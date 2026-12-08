@@ -165,28 +165,101 @@ export function categoryScore(reviewCount: number, authenticTotal: number) {
   return { score: 0, status: "alert" as const, ratio };
 }
 
-/** La consigne envoyée au modèle : catégories fixes, avis numérotés, réponse JSON. */
-export function buildVigilancePrompt(concerns: GoogleReview[]): string {
-  const reviewsText = concerns
-    .map((review, index) => `Avis ${index + 1} (${review.rating ?? "?"}★, ${review.relativeTime}): "${review.text}"`)
+/**
+ * Depuis le 08/12/2026 : un même client qui raconte son histoire en deux avis (« SUITE
+ * COMMENTAIRE MARTIN », « (suite) », « partie 2 », « 2/2 ») ne compte qu'une fois. Un avis
+ * négatif (≤ 3★) qui COMMENCE par une marque de suite est rattaché à un autre avis négatif
+ * publié à 2 jours au plus : celui dont l'auteur est nommé au début de la suite, sinon le seul
+ * candidat. Sans candidat certain, rien n'est fusionné. Le texte fusionné garde les deux parties.
+ */
+const CONTINUATION_START = /^[\s("«“[*-]*(?:suite(?![\p{L}])|partie\s*(?:2|deux)(?![\p{L}\p{N}])|2\s*\/\s*2(?![\p{N}])|\.{3}|…)/iu;
+const CONTINUATION_MAX_DAYS = 2;
+
+export type MergedReview = GoogleReview & { mergedAuthors?: string[] };
+
+function reviewDay(review: GoogleReview): number | null {
+  if (!review.isoDate) return null;
+  const time = new Date(review.isoDate).getTime();
+  return Number.isNaN(time) ? null : time / 86_400_000;
+}
+
+export function mergeContinuedReviews(reviews: GoogleReview[]): MergedReview[] {
+  const result: MergedReview[] = reviews.map((review) => ({ ...review }));
+  const removed = new Set<number>();
+  reviews.forEach((review, index) => {
+    if ((review.rating ?? 5) > 3 || !CONTINUATION_START.test(review.text)) return;
+    const day = reviewDay(review);
+    if (day == null) return;
+    const candidates = reviews
+      .map((other, otherIndex) => ({ other, otherIndex }))
+      .filter(({ other, otherIndex }) => {
+        if (otherIndex === index || removed.has(otherIndex) || (other.rating ?? 5) > 3) return false;
+        if (CONTINUATION_START.test(other.text)) return false;
+        const otherDay = reviewDay(other);
+        return otherDay != null && Math.abs(otherDay - day) <= CONTINUATION_MAX_DAYS;
+      });
+    const head = foldText(review.text.slice(0, 120));
+    const named = candidates.filter(({ other }) =>
+      foldText(other.author)
+        .split(/[^\p{L}]+/u)
+        .some((word) => word.length >= 3 && new RegExp(`(?<![\\p{L}])${word}(?![\\p{L}])`, "u").test(head)),
+    );
+    const target = named.length === 1 ? named[0] : named.length === 0 && candidates.length === 1 ? candidates[0] : null;
+    if (!target) return;
+    const base = result[target.otherIndex];
+    result[target.otherIndex] = {
+      ...base,
+      rating: Math.min(base.rating ?? 5, review.rating ?? 5),
+      text: `${base.text}\n\n[Suite publiée par ${review.author}] ${review.text}`,
+      mergedAuthors: [...(base.mergedAuthors ?? [base.author]), review.author],
+    };
+    removed.add(index);
+  });
+  return result.filter((_, index) => !removed.has(index));
+}
+
+/**
+ * Depuis le 08/12/2026 : le modèle reçoit les avis de 1 à 4★, dont beaucoup de compliments.
+ * Avant : « catégorise les avis négatifs », sans possibilité de dire « aucun problème » ; un 4★
+ * élogieux finissait dans « Autres problèmes » avec un compliment pour preuve. Désormais le
+ * modèle répond avis par avis, ne cite que les avis qui DÉCRIVENT un problème, et donne pour
+ * chaque catégorie la phrase de l'avis qui décrit ce problème.
+ */
+export function buildVigilancePrompt(reviews: GoogleReview[]) {
+  const reviewsText = reviews
+    .map(
+      (review, index) =>
+        `Avis ${index + 1} (${review.rating ?? "?"}★, ${review.relativeTime}): "${review.text}"`
+    )
     .join("\n");
-  const categoriesDesc = VIGILANCE_CATEGORIES.map((category) => `- "${category.id}" : ${category.label}`).join("\n");
+  const categoriesDesc = VIGILANCE_CATEGORIES.map(
+    (category) => `- "${category.id}" : ${category.label}`
+  ).join("\n");
 
   return `Tu es un analyste qualité déménagement.
-Catégorise les avis négatifs suivants dans les catégories fixes.
+Voici des avis clients de 1 à 4 étoiles. Beaucoup ne décrivent AUCUN problème : ce sont des compliments.
+Repère seulement les avis qui DÉCRIVENT un problème vécu avec le déménageur, et classe chaque problème dans une catégorie fixe.
 
 CATÉGORIES:
 ${categoriesDesc}
+
+RÈGLES:
+1. Un avis qui ne décrit aucun problème n'apparaît PAS dans la réponse. Un compliment n'est jamais un problème.
+2. Pour chaque catégorie retenue, "quote" est la phrase de l'avis qui décrit CE problème, copiée mot pour mot. Une phrase positive ou neutre de l'avis (« les gars étaient charmants ») n'est jamais une preuve.
+3. "personnel" : seulement un comportement désagréable du personnel décrit par le client.
+4. "autres" : seulement un problème réel qui n'entre dans aucune autre catégorie.
+5. Si l'avis dit que CE problème a été réglé ensuite (réparation, dédommagement, geste commercial), mets "resolved": true. Sinon "resolved": false.
 
 AVIS:
 ${reviewsText}
 
 Réponds UNIQUEMENT en JSON:
 {
-  "classifications":[
-    {"categoryId":"casse_degradation","reviewNumbers":[1,4],"evidence":["..."] }
+  "reviews":[
+    {"reviewNumber":3,"problems":[{"categoryId":"casse_degradation","quote":"...","resolved":false}]}
   ]
-}`;
+}
+Si aucun avis ne décrit de problème : {"reviews":[]}`;
 }
 
 /** Minuscules, apostrophes unifiées, accents GARDÉS ; même longueur que `foldText`. */
@@ -375,6 +448,14 @@ const CATEGORY_PATTERNS = new Map(
  * expression positive contredite (« délai annoncé non respecté ») ne neutralise rien.
  */
 export function buildHeuristicVigilance(authentic: GoogleReview[]): VigilanceCategoryResult[] {
+  return heuristicVigilanceDetailed(authentic, authentic.length).categories;
+}
+
+/**
+ * L'heuristique avec son détail avis par avis (08/12/2026). `authenticTotal` : le dénominateur des
+ * seuils, qui reste le nombre d'avis authentiques même quand deux avis d'un même récit sont fusionnés.
+ */
+function heuristicVigilanceDetailed(authentic: GoogleReview[], authenticTotal: number) {
   const concerns = authentic.filter((review) => (review.rating ?? 0) <= 4);
   const folded = new Map(concerns.map((review) => [review, foldText(review.text)]));
   const lowered = new Map(concerns.map((review) => [review, lowerText(review.text)]));
@@ -388,14 +469,14 @@ export function buildHeuristicVigilance(authentic: GoogleReview[]): VigilanceCat
     keywordMatches.set(category.id, matched);
   }
 
-  return VIGILANCE_CATEGORIES.map((category) => {
+  const detailed = VIGILANCE_CATEGORIES.map((category) => {
     const matched =
       keywordMatches.get(category.id) ??
       concerns.filter((review) => (review.rating ?? 0) <= 3 && !matchedByKeyword.has(review));
     const uniqueMatched = Array.from(
-      new Map(matched.map((review) => [`${review.author}|${review.text.slice(0, 60)}`, review])).values(),
+      new Map(matched.map((review) => [`${review.author}|${review.text.slice(0, 60)}`, review])).values()
     );
-    const scoreInfo = categoryScore(uniqueMatched.length, Math.max(authentic.length, 1));
+    const scoreInfo = categoryScore(uniqueMatched.length, Math.max(authenticTotal, 1));
     return {
       id: category.id,
       label: category.label,
@@ -405,54 +486,141 @@ export function buildHeuristicVigilance(authentic: GoogleReview[]): VigilanceCat
       score: scoreInfo.score,
       status: scoreInfo.status,
       evidence: uniqueMatched.slice(0, 3).map((review) => review.text.slice(0, 220)),
+      matched: uniqueMatched,
     };
   });
+  const findings = heuristicFindings(detailed);
+  const categories: VigilanceCategoryResult[] = detailed.map(({ matched: _matched, ...category }) => category);
+  return { categories, findings };
+}
+
+/** Le détail d'un avis retenu par la vigilance (depuis le 08/12/2026) : pour contrôler un comptage. */
+export type VigilanceReviewFinding = NonNullable<VigilanceSnapshot["reviewFindings"]>[number];
+
+function compactText(text: string) {
+  return foldText(text)
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
 }
 
 /**
- * Relit la réponse du modèle sans lui faire confiance : catégories de la liste
- * fermée seulement, numéros d'avis dans les bornes, chaque avis compté une fois.
+ * Un problème que le client dit lui-même réglé ensuite (réparation, dédommagement, avis mis à jour)
+ * compte pour un demi-avis dans les seuils (depuis le 08/12/2026). `reviewCount` reste le nombre d'avis qui
+ * décrivent le problème ; `resolvedCount` dit combien d'entre eux le disent réglé.
+ */
+export const RESOLVED_PROBLEM_WEIGHT = 0.5;
+
+/** Le compte qui entre dans les seuils : un avis réglé pèse `RESOLVED_PROBLEM_WEIGHT`. */
+export function weightedProblemCount(reviewCount: number, resolvedCount = 0) {
+  return reviewCount - resolvedCount * (1 - RESOLVED_PROBLEM_WEIGHT);
+}
+
+/**
+ * La citation est-elle bien un passage de l'avis ? Accents, ponctuation, guillemets et points
+ * de suspension ignorés. Une citation reformulée est acceptée si au moins 80 % de ses mots
+ * (3 lettres et plus) sont dans l'avis ; une citation inventée est refusée.
+ */
+export function quoteFoundInReview(quote: string, reviewText: string): boolean {
+  const q = compactText(quote);
+  if (q.length < 3) return false;
+  const text = compactText(reviewText);
+  if (text.includes(q)) return true;
+  const words = q.split(" ").filter((word) => word.length >= 3);
+  if (words.length < 3) return false;
+  const textWords = new Set(text.split(" "));
+  return words.filter((word) => textWords.has(word)).length / words.length >= 0.8;
+}
+
+/**
+ * Relit la réponse du modèle sans lui faire confiance (depuis le 08/12/2026) :
+ * - catégories de la liste fermée, numéros d'avis dans les bornes, un avis compté une fois par catégorie ;
+ * - une catégorie n'est retenue que si sa citation est un passage de l'avis ;
+ * - « Autres problèmes » ne compte que les avis négatifs (≤ 3★), même règle que l'heuristique
+ *   depuis le 08/10/2026 : un 4★ avec un vrai problème l'a dans une catégorie nommée.
  * `null` si la réponse n'a pas la forme attendue (on garde alors l'heuristique).
  */
 export function categoriesFromLlmAnswer(
   json: unknown,
-  concernsCount: number,
+  concerns: MergedReview[],
   authenticTotal: number,
-): VigilanceCategoryResult[] | null {
-  const classifications =
-    json && typeof json === "object" ? (json as { classifications?: unknown }).classifications : undefined;
-  if (!Array.isArray(classifications)) return null;
+): { categories: VigilanceCategoryResult[]; findings: VigilanceReviewFinding[]; rejectedQuotes: number } | null {
+  const entries = json && typeof json === "object" ? (json as { reviews?: unknown }).reviews : undefined;
+  if (!Array.isArray(entries)) return null;
 
-  return VIGILANCE_CATEGORIES.map((category) => {
-    const reviewNumbers = new Set<number>();
-    const evidence: string[] = [];
-    for (const entry of classifications) {
-      if (!entry || typeof entry !== "object") continue;
-      const { categoryId, reviewNumbers: numbers, evidence: items } = entry as {
-        categoryId?: unknown;
-        reviewNumbers?: unknown;
-        evidence?: unknown;
-      };
-      if (categoryId !== category.id) continue;
-      for (const n of Array.isArray(numbers) ? numbers : []) {
-        if (typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= concernsCount) reviewNumbers.add(n);
+  const knownIds = new Set(VIGILANCE_CATEGORIES.map((category) => category.id));
+  const byReview = new Map<number, VigilanceReviewFinding>();
+  let rejectedQuotes = 0;
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object") continue;
+    const { reviewNumber, problems } = entry as { reviewNumber?: unknown; problems?: unknown };
+    if (typeof reviewNumber !== "number" || !Number.isInteger(reviewNumber)) continue;
+    if (reviewNumber < 1 || reviewNumber > concerns.length || !Array.isArray(problems)) continue;
+    const review = concerns[reviewNumber - 1];
+    for (const problem of problems) {
+      if (!problem || typeof problem !== "object") continue;
+      const { categoryId, quote, resolved } = problem as { categoryId?: unknown; quote?: unknown; resolved?: unknown };
+      if (typeof categoryId !== "string" || !knownIds.has(categoryId)) continue;
+      if (categoryId === "autres" && (review.rating ?? 0) > 3) continue;
+      if (typeof quote !== "string" || !quoteFoundInReview(quote, review.text)) {
+        rejectedQuotes += 1;
+        continue;
       }
-      for (const item of Array.isArray(items) ? items : []) {
-        if (typeof item === "string" && item.trim()) evidence.push(item.trim());
-      }
+      const finding =
+        byReview.get(reviewNumber) ??
+        ({
+          author: review.author,
+          date: review.isoDate ?? null,
+          rating: review.rating ?? null,
+          ...(review.mergedAuthors ? { mergedAuthors: review.mergedAuthors } : {}),
+          problems: [],
+        } as VigilanceReviewFinding);
+      if (finding.problems.some((p) => p.categoryId === categoryId)) continue;
+      finding.problems.push({ categoryId, quote: quote.trim().slice(0, 300), resolved: resolved === true });
+      byReview.set(reviewNumber, finding);
     }
-    const scoreInfo = categoryScore(reviewNumbers.size, Math.max(authenticTotal, 1));
+  }
+
+  const findings = Array.from(byReview.entries())
+    .sort(([a], [b]) => a - b)
+    .map(([, finding]) => finding);
+  const categories = VIGILANCE_CATEGORIES.map((category) => {
+    const hits = findings.flatMap((finding) => finding.problems.filter((p) => p.categoryId === category.id));
+    const resolvedCount = hits.filter((hit) => hit.resolved).length;
+    const scoreInfo = categoryScore(weightedProblemCount(hits.length, resolvedCount), Math.max(authenticTotal, 1));
     return {
       id: category.id,
       label: category.label,
       weight: category.weight,
-      reviewCount: reviewNumbers.size,
+      reviewCount: hits.length,
+      ...(resolvedCount > 0 ? { resolvedCount } : {}),
       ratio: scoreInfo.ratio,
       score: scoreInfo.score,
       status: scoreInfo.status,
-      evidence: evidence.slice(0, 3),
+      evidence: hits.slice(0, 3).map((hit) => hit.quote),
     };
   });
+  return { categories, findings, rejectedQuotes };
+}
+
+/** Le détail avis par avis de l'heuristique : l'avis entier tient lieu de citation. */
+function heuristicFindings(categories: Array<VigilanceCategoryResult & { matched?: GoogleReview[] }>): VigilanceReviewFinding[] {
+  const byReview = new Map<GoogleReview, VigilanceReviewFinding>();
+  for (const category of categories) {
+    for (const review of category.matched ?? []) {
+      const finding =
+        byReview.get(review) ??
+        ({
+          author: review.author,
+          date: review.isoDate ?? null,
+          rating: review.rating ?? null,
+          ...((review as MergedReview).mergedAuthors ? { mergedAuthors: (review as MergedReview).mergedAuthors } : {}),
+          problems: [],
+        } as VigilanceReviewFinding);
+      finding.problems.push({ categoryId: category.id, quote: review.text.slice(0, 300), resolved: false });
+      byReview.set(review, finding);
+    }
+  }
+  return Array.from(byReview.values());
 }
 
 /**
@@ -473,19 +641,27 @@ export async function deriveVigilanceSnapshot(
   options: { llm?: readonly LlmClient[] } = {},
 ): Promise<VigilanceSnapshot> {
   const authentic = detectFakeReviews(reviews).filter((review) => !review.suspicious);
-  const concerns = authentic.filter((review) => (review.rating ?? 0) <= 4);
+  // Depuis le 08/12/2026 : un récit publié en deux avis se lit comme un seul ; le
+  // dénominateur des seuils reste le nombre d'avis authentiques.
+  const merged = mergeContinuedReviews(authentic);
+  const concerns = merged.filter((review) => (review.rating ?? 0) <= 4);
 
-  let categories = buildHeuristicVigilance(authentic);
+  const heuristic = heuristicVigilanceDetailed(merged, authentic.length);
+  let categories = heuristic.categories;
+  let reviewFindings: VigilanceReviewFinding[] = heuristic.findings;
+  let rejectedQuotes = 0;
   let method: VigilanceSnapshot["method"] = "keywords";
   // Depuis le 14/10/2026 : un modèle en échec (délai, réseau, réponse illisible)
   // ne fait jamais échouer le calcul ; le repli sur les mots-clés est tracé.
   let fallbackReason: string | null = null;
   let llmFallback = false;
   if (concerns.length > 0 && options.llm && options.llm.length > 0) {
-    const answer = await completeJsonWithFallback(options.llm, buildVigilancePrompt(concerns), { maxTokens: 1200 });
-    const fromLlm = answer ? categoriesFromLlmAnswer(answer.json, concerns.length, authentic.length) : null;
+    const answer = await completeJsonWithFallback(options.llm, buildVigilancePrompt(concerns), { maxTokens: 3000 });
+    const fromLlm = answer ? categoriesFromLlmAnswer(answer.json, concerns, authentic.length) : null;
     if (fromLlm) {
-      categories = fromLlm;
+      categories = fromLlm.categories;
+      reviewFindings = fromLlm.findings;
+      rejectedQuotes = fromLlm.rejectedQuotes;
       method = "llm";
     } else {
       llmFallback = true;
@@ -509,5 +685,8 @@ export async function deriveVigilanceSnapshot(
     fallbackReason,
     llmFallback,
     noReviews,
+    reviewFindings,
+    mergedReviews: authentic.length - merged.length,
+    rejectedQuotes,
   };
 }

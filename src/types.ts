@@ -111,6 +111,8 @@ export interface VigilanceCategoryResult {
   label: string;
   weight: number;
   reviewCount: number;
+  /** Depuis le 08/12/2026 : parmi ces avis, ceux qui disent le problème réglé ; ils comptent pour moitié dans les seuils. */
+  resolvedCount?: number;
   ratio: number;
   score: number;
   status: "ok" | "warning" | "alert";
@@ -134,6 +136,22 @@ export interface VigilanceSnapshot {
   llmFallback?: boolean;
   /** Aucun avis retenu : vigilance neutre 50 (depuis le 14/10/2026 ; 100 avant). */
   noReviews?: boolean;
+  /**
+   * Le classement avis par avis, pour qu'un comptage se contrôle (depuis le 08/12/2026) :
+   * chaque avis retenu, ses catégories et la phrase qui décrit chaque problème.
+   */
+  reviewFindings?: Array<{
+    author: string;
+    date: string | null;
+    rating: number | null;
+    /** Récit publié en deux avis et lu comme un seul : les auteurs des deux parties. */
+    mergedAuthors?: string[];
+    problems: Array<{ categoryId: string; quote: string; resolved: boolean }>;
+  }>;
+  /** Nombre d'avis rattachés à un autre comme suite d'un même récit. */
+  mergedReviews?: number;
+  /** Citations du modèle refusées parce qu'elles ne sont pas un passage de l'avis. */
+  rejectedQuotes?: number;
   windowMonths?: 12 | 24;
   reviewsCount12m?: number;
   reviewsCount24m?: number;

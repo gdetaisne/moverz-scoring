@@ -10,8 +10,11 @@ import {
   deriveVigilanceSnapshot,
   detectFakeReviews,
   isNeutralisedOccurrence,
+  mergeContinuedReviews,
+  quoteFoundInReview,
   reputationVolumeCap,
   VIGILANCE_NO_REVIEWS_SCORE,
+  weightedProblemCount,
 } from "../src/reputation.js";
 import { review, reviewsOf } from "./helpers.js";
 
@@ -112,7 +115,7 @@ describe("vigilance", () => {
 
   it("la classification d'un modèle remplace l'heuristique quand elle est lisible", async () => {
     const reviews = [...reviewsOf(19), review({ rating: 3, text: "Correct mais une commode abîmée pendant le transport, dommage vraiment." })];
-    const llm = fakeLlm({ classifications: [{ categoryId: "casse_degradation", reviewNumbers: [1], evidence: ["commode abîmée"] }] });
+    const llm = fakeLlm({ reviews: [{ reviewNumber: 1, problems: [{ categoryId: "casse_degradation", quote: "une commode abîmée" }] }] });
     const v = await deriveVigilanceSnapshot(reviews, { llm: [llm] });
     assert.equal(v.method, "llm");
     assert.equal(v.categories.find((c) => c.id === "autres")?.score, 100, "le modèle ne range pas cet avis dans « autres »");
@@ -120,15 +123,99 @@ describe("vigilance", () => {
   });
 
   it("la réponse du modèle est relue : catégorie inconnue, numéros hors bornes et doublons ignorés", () => {
-    const cats = categoriesFromLlmAnswer(
-      { classifications: [{ categoryId: "vol", reviewNumbers: [1, 1, 7, 0, 1.5] }, { categoryId: "inventee", reviewNumbers: [2] }] },
-      2,
+    const concerns = [
+      review({ rating: 1, text: "Deux cartons ont disparu pendant le trajet et personne ne répond à nos mails." }),
+      review({ rating: 2, text: "Un miroir rayé à l'arrivée, aucune réponse du service client." }),
+    ];
+    const result = categoriesFromLlmAnswer(
+      {
+        reviews: [
+          { reviewNumber: 1, problems: [{ categoryId: "vol", quote: "Deux cartons ont disparu" }, { categoryId: "vol", quote: "personne ne répond" }] },
+          { reviewNumber: 1.5, problems: [{ categoryId: "vol", quote: "Deux cartons ont disparu" }] },
+          { reviewNumber: 7, problems: [{ categoryId: "vol", quote: "Deux cartons ont disparu" }] },
+          { reviewNumber: 2, problems: [{ categoryId: "inventee", quote: "Un miroir rayé" }] },
+        ],
+      },
+      concerns,
       100,
     );
-    assert.ok(cats);
-    assert.equal(cats.find((c) => c.id === "vol")?.reviewCount, 1);
-    assert.equal(cats.some((c) => c.id === "inventee"), false);
-    assert.equal(categoriesFromLlmAnswer({ autre: "chose" }, 2, 100), null);
+    assert.ok(result);
+    assert.equal(result.categories.find((c) => c.id === "vol")?.reviewCount, 1);
+    assert.equal(result.categories.some((c) => c.id === "inventee"), false);
+    assert.equal(categoriesFromLlmAnswer({ autre: "chose" }, concerns, 100), null);
+  });
+
+  // Depuis le 08/12/2026 : défauts constatés sur une fiche réelle (compliments comptés
+  // comme problèmes, récit en deux avis compté deux fois). Données fictives.
+  it("un compliment n'est jamais une preuve : « Autres problèmes » ne lit que les avis ≤ 3★", () => {
+    const compliment = review({ rating: 4, text: "Alice, Bruno et Chloé sont compétents, efficaces et sympathiques !" });
+    const result = categoriesFromLlmAnswer(
+      { reviews: [{ reviewNumber: 1, problems: [{ categoryId: "autres", quote: "sont compétents, efficaces et sympathiques" }] }] },
+      [compliment],
+      50,
+    );
+    assert.equal(result?.categories.find((c) => c.id === "autres")?.reviewCount, 0);
+  });
+
+  it("une citation qui n'est pas un passage de l'avis est refusée", () => {
+    const casse = review({ rating: 1, text: "Le buffet est arrivé avec un pied cassé et personne ne répond." });
+    const result = categoriesFromLlmAnswer(
+      { reviews: [{ reviewNumber: 1, problems: [{ categoryId: "vol", quote: "deux cartons ont disparu pendant le transport" }] }] },
+      [casse],
+      50,
+    );
+    assert.equal(result?.categories.find((c) => c.id === "vol")?.reviewCount, 0);
+    assert.equal(result?.rejectedQuotes, 1);
+    assert.equal(quoteFoundInReview("« ...le buffet est arrive avec un pied casse... »", casse.text), true);
+  });
+
+  it("le classement avis par avis est conservé, avec le litige réglé signalé", async () => {
+    const reviews = [...reviewsOf(40), review({ author: "Client Casse", rating: 2, text: "Le buffet est arrivé avec un pied cassé, mais ils ont remboursé la réparation." })];
+    const llm = fakeLlm({ reviews: [{ reviewNumber: 1, problems: [{ categoryId: "casse_degradation", quote: "un pied cassé", resolved: true }] }] });
+    const v = await deriveVigilanceSnapshot(reviews, { llm: [llm] });
+    assert.deepEqual(v.reviewFindings?.map((f) => [f.author, f.problems]), [
+      ["Client Casse", [{ categoryId: "casse_degradation", quote: "un pied cassé", resolved: true }]],
+    ]);
+  });
+
+  it("un problème que le client dit réglé compte pour un demi-avis dans les seuils", () => {
+    const casse = review({ rating: 1, text: "Le buffet est arrivé avec un pied cassé et personne ne répond." });
+    const regle = review({ rating: 4, text: "Un meuble a été abîmé, mais ils ont tout réglé ensuite et m'ont dédommagé." });
+    const answer = (resolved: boolean) => ({
+      reviews: [
+        { reviewNumber: 1, problems: [{ categoryId: "casse_degradation", quote: "un pied cassé" }] },
+        { reviewNumber: 2, problems: [{ categoryId: "casse_degradation", quote: "Un meuble a été abîmé", resolved }] },
+      ],
+    });
+    // 2 avis sur 60 = 3,3 % : 0. 1,5 avis sur 60 = 2,5 % : 50.
+    assert.equal(categoriesFromLlmAnswer(answer(false), [casse, regle], 60)?.categories.find((c) => c.id === "casse_degradation")?.score, 0);
+    const avecRegle = categoriesFromLlmAnswer(answer(true), [casse, regle], 60)?.categories.find((c) => c.id === "casse_degradation");
+    assert.equal(avecRegle?.reviewCount, 2);
+    assert.equal(avecRegle?.resolvedCount, 1);
+    assert.equal(avecRegle?.score, 50);
+    assert.equal(weightedProblemCount(3, 2), 2);
+  });
+
+  it("un récit publié en deux avis compte une fois ; le dénominateur reste le nombre d'avis", async () => {
+    const partie1 = review({ author: "Paul Martin", rating: 1, text: "Le garde-meubles promis n'existait pas et on m'a facturé 300 € de plus pour le transport." });
+    const partie2 = review({ author: "Jeanne Petit", rating: 1, text: "SUITE COMMENTAIRE MARTIN : ensuite on m'a encore demandé 180 euros pour récupérer mes meubles." });
+    const merged = mergeContinuedReviews([partie2, partie1]);
+    assert.equal(merged.length, 1);
+    assert.deepEqual(merged[0]?.mergedAuthors, ["Paul Martin", "Jeanne Petit"]);
+    const llm = fakeLlm({ reviews: [{ reviewNumber: 1, problems: [{ categoryId: "prix_modifie", quote: "on m'a facturé 300 € de plus" }] }] });
+    const v = await deriveVigilanceSnapshot([...reviewsOf(41), partie1, partie2], { llm: [llm] });
+    assert.equal(v.totalAuthenticReviews, 43);
+    assert.equal(v.mergedReviews, 1);
+    assert.equal(v.categories.find((c) => c.id === "prix_modifie")?.reviewCount, 1);
+  });
+
+  it("pas de fusion sans marque de suite, ni quand le rattachement est ambigu", () => {
+    const a = review({ rating: 1, text: "Le garde-meubles promis n'existait pas, facturé 300 € de plus." });
+    const b = review({ rating: 1, text: "Un miroir rayé à l'arrivée, aucune réponse du service client." });
+    const suite = review({ rating: 1, text: "(suite) et toujours aucune nouvelle de mes meubles." });
+    assert.equal(mergeContinuedReviews([a, b]).length, 2);
+    assert.equal(mergeContinuedReviews([a, b, suite]).length, 3);
+    assert.equal(mergeContinuedReviews([a, suite]).length, 1);
   });
 
   it("aucun modèle ne répond : on garde l'heuristique, sans erreur", async () => {
