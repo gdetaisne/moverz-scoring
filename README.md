@@ -86,6 +86,10 @@ Décisions de Guillaume Stehelin de Taisne. Version des règles : `legacy-compat
 7. **La méthode suivie, enregistrée avec chaque note (15/10).** Critère par critère, lisible par l'équipe seulement.
 8. **« Vérifier un déménageur » : en cas de doute, des données fraîches (15/10).** Fiche remise sur la bonne entreprise quand c'est sûr, jamais pour un partenaire sans l'équipe, jamais de seconde fiche ni de note douteuse. Détail : [`docs/METIER.md`](docs/METIER.md) (§ 7, « Un seul Score ») et [`docs/architecture.md`](docs/architecture.md#un-seul-score--loutil-vérifier-un-déménageur).
 
+## Changement du 8 décembre 2026
+
+**La lecture des avis par le modèle de langage, relue.** Un compliment n'est plus compté comme un problème : le modèle ne cite que les avis qui décrivent un problème, avec la phrase qui le décrit, et une citation qui n'est pas un passage de l'avis est refusée ; « Autres problèmes » ne lit que les avis de 3★ ou moins. Un récit publié en deux avis par le même client compte une fois. Un problème que le client dit lui-même réglé compte pour un demi-avis dans les seuils. Le classement avis par avis est conservé avec chaque note (`reviewFindings`). Détail : [`docs/METIER.md`](docs/METIER.md) (§ 6 et § 9).
+
 ## Comment ce dépôt est tenu à jour
 
 Le score tourne en production depuis le monorepo privé de Moverz ; ce dépôt en est la copie publique. Règle, inscrite dans les consignes du monorepo : **toute modification du système de scoring met à jour ce dépôt (code, tests et documentation) dans la même tâche.**
